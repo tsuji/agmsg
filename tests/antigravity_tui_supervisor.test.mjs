@@ -1195,3 +1195,58 @@ assert module.explain_claim_refusal('unknown:claim_failed', str(project), 'demo'
 assert module.explain_claim_refusal('held:no-pid-here', str(project), 'demo', 'agy') == 'held:no-pid-here'
 `);
 });
+
+test('agy 1.5 idle layout: injectable with a tinted placeholder, not with a draft, a busy status, or a dialog', () => {
+  runPython(`
+import importlib.util
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+s = module.Supervisor.__new__(module.Supervisor)
+s.last_output = 0
+RULE = '\\x1b[38;2;65;72;104m' + '─' * 80 + '\\x1b[m'
+MARK = '\\x1b[38;2;122;162;247m>\\x1b[m '
+HINT = '\\x1b[38;2;154;165;206m{}\\x1b[m'
+STATUS = '\\x1b[90m╭─\\x1b[m \\x1b[92;1m● {}\\x1b[90;22m ╱ \\x1b[95;3mModel (Medium)\\x1b[m\\r\\n\\x1b[90m╰─ctx \\x1b[97;1m0.0%\\x1b[90;22m · quota\\x1b[m'
+def screen(input_row, status='READY', cols=100):
+    s.screen = module.TerminalScreen(20, cols)
+    s.screen.feed(('banner\\r\\n\\r\\n' + RULE + '\\r\\n' + input_row + '\\r\\n' + RULE + '\\r\\n' + STATUS.format(status)).encode())
+    assert not s.screen.uncertain, s.screen.uncertain_reason
+    return s.input_ready()
+assert screen(MARK + HINT.format('Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'))
+assert screen(MARK + HINT.format('Plan mode: research & plan only'))
+assert screen('\\x1b[38;2;122;162;247m>\\x1b[m'), 'an empty marker without placeholder is idle'
+assert screen(MARK + HINT.format('Auto mode: ' + 'x' * 120), cols=100), 'a wrapped placeholder is still idle'
+assert screen('\\x1b[38;5;12m>\\x1b[0m \\x1b[38;5;8mAuto mode: edits\\x1b[0m'), '256-color placeholder'
+assert not screen(MARK + 'draft'), 'untinted text is a typed draft'
+assert not screen(MARK + HINT.format('Auto mode') + ' draft'), 'mixed placeholder and draft'
+assert not screen(MARK + HINT.format('Auto mode: edits'), status='WORKING')
+assert not screen(MARK + HINT.format('Auto mode: edits'), status='READYING')
+assert not screen('> Yes, I trust this folder'), 'a dialog row is not an input field'
+# Typed draft replacing the placeholder in place, as agy 1.5.13 renders it.
+screen(MARK + HINT.format('Auto mode: edits & safe commands'))
+s.screen.row, s.screen.col = 3, 2
+s.screen.feed(b'\\x1b[?25lx\\x1b[K\\x1b[?25h')
+assert not s.input_ready()
+`);
+});
+
+test('IL/DL shift lines and their tint; SGR tracking resets on 0 and 39', () => {
+  runPython(`
+import importlib.util
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+t = module.TerminalScreen(4, 10)
+t.feed(b'a\\r\\n\\x1b[31mb\\x1b[39mc\\r\\nd\\x1b[2;1H\\x1b[1L')
+assert not t.uncertain, t.uncertain_reason
+assert t.lines() == ['a', '', 'bc', 'd'], t.lines()
+assert t.tinted[2][0] and not t.tinted[2][1]
+t.feed(b'\\x1b[1;1H\\x1b[2M')
+assert t.lines() == ['bc', 'd', '', ''], t.lines()
+assert t.tinted[0][0] and not t.tinted[0][1]
+t.feed(b'\\x1b[3;1H\\x1b[38;2;1;2;3mx\\x1b[0my\\x1b[38;5;8mz\\x1b[mw')
+assert [t.tinted[2][c] for c in range(4)] == [True, False, True, False]
+`);
+});

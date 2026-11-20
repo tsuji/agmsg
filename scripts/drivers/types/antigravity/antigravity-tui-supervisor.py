@@ -166,6 +166,10 @@ class TerminalScreen:
     """Fail-closed VT screen model limited to the range needed for receipt checks."""
     def __init__(self, rows, cols):
         self.rows=max(1,rows); self.cols=max(1,cols); self.cells=[[' ']*self.cols for _ in range(self.rows)]
+        # tinted[r][c]: the glyph was drawn with a non-default foreground (SGR 30-37/90-97/38).
+        # agy 1.5 draws its input placeholder tinted and a typed draft in the default color.
+        # Only non-blank cells are ever consulted, so blanking a cell need not reset its flag.
+        self.tinted=[[False]*self.cols for _ in range(self.rows)]; self.fg_tinted=False
         self.row=0; self.col=0; self.saved=(0,0); self.state='normal'; self.sequence=''; self.decoder=codecs.getincrementaldecoder('utf-8')('replace'); self.uncertain=False; self.uncertain_reason=None; self.alternate_screen=False
     def mark_uncertain(self, reason):
         self.uncertain=True
@@ -173,17 +177,18 @@ class TerminalScreen:
     def resize(self, rows, cols):
         rows=max(1,rows); cols=max(1,cols)
         if (rows,cols)==(self.rows,self.cols): return False
-        new=[[' ']*cols for _ in range(rows)]
+        new=[[' ']*cols for _ in range(rows)]; tinted=[[False]*cols for _ in range(rows)]
         for r in range(min(rows,self.rows)):
-            for c in range(min(cols,self.cols)): new[r][c]=self.cells[r][c]
-        self.rows=rows; self.cols=cols; self.cells=new; self.row=min(self.row,rows-1); self.col=min(self.col,cols-1)
+            for c in range(min(cols,self.cols)): new[r][c]=self.cells[r][c]; tinted[r][c]=self.tinted[r][c]
+        self.rows=rows; self.cols=cols; self.cells=new; self.tinted=tinted; self.row=min(self.row,rows-1); self.col=min(self.col,cols-1)
         for r in range(self.rows): self._normalize_row(r)
         self.mark_uncertain('resize')
         return True
     def clear(self):
         self.cells=[[' ']*self.cols for _ in range(self.rows)]; self.row=0; self.col=0
     def _scroll(self):
-        while self.row>=self.rows: self.cells.pop(0); self.cells.append([' ']*self.cols); self.row-=1
+        while self.row>=self.rows:
+            self.cells.pop(0); self.cells.append([' ']*self.cols); self.tinted.pop(0); self.tinted.append([False]*self.cols); self.row-=1
     def _linefeed(self): self.row+=1; self._scroll()
     @staticmethod
     def _wide_lead(cell):
@@ -216,8 +221,8 @@ class TerminalScreen:
         if self.col+width>self.cols: self.col=0; self._linefeed()
         self._detach_cell(self.row,self.col)
         if width==2:self._detach_cell(self.row,self.col+1)
-        self.cells[self.row][self.col]=ch
-        if width==2 and self.col+1<self.cols:self.cells[self.row][self.col+1]=''
+        self.cells[self.row][self.col]=ch; self.tinted[self.row][self.col]=self.fg_tinted
+        if width==2 and self.col+1<self.cols:self.cells[self.row][self.col+1]=''; self.tinted[self.row][self.col+1]=self.fg_tinted
         self.col+=width
         if self.col>=self.cols:self.col=self.cols
     @staticmethod
@@ -225,6 +230,18 @@ class TerminalScreen:
         body=body.lstrip('?><=!')
         body=re.sub(r'[ -/]', '', body)
         return [int(x) if x.isdigit() else 0 for x in body.split(';')] if body else [0]
+    def _sgr(self, body):
+        # Track only whether the foreground is non-default; other attributes do not matter here.
+        tokens=body.split(';') if body else ['0']; i=0
+        while i<len(tokens):
+            token=tokens[i]; head=token.split(':')[0]; value=int(head) if head.isdigit() else 0 if head=='' else -1
+            if value in (0,39): self.fg_tinted=False
+            elif 30<=value<=37 or 90<=value<=97: self.fg_tinted=True
+            elif value==38:
+                self.fg_tinted=True
+                if ':' not in token and i+1<len(tokens): i+=2 if tokens[i+1]=='5' else 4 if tokens[i+1]=='2' else 0
+            elif value==48 and ':' not in token and i+1<len(tokens): i+=2 if tokens[i+1]=='5' else 4 if tokens[i+1]=='2' else 0
+            i+=1
     def _csi(self, sequence):
         final=sequence[-1]; body=sequence[:-1]; p=self._params(body); n=p[0] or 1
         if final=='A': self.row=max(0,self.row-n)
@@ -256,10 +273,24 @@ class TerminalScreen:
         elif final=='X': self._clear_range(self.row,self.col,min(self.cols,self.col+n))
         elif final=='P':
             end=min(self.cols,self.col+n); self.cells[self.row][self.col:]=self.cells[self.row][end:]+[' ']*(end-self.col)
+            self.tinted[self.row][self.col:]=self.tinted[self.row][end:]+[False]*(end-self.col)
             self._normalize_row(self.row)
         elif final=='@':
             self.cells[self.row][self.col:]=([' ']*n+self.cells[self.row][self.col:])[:self.cols-self.col]
+            self.tinted[self.row][self.col:]=([False]*n+self.tinted[self.row][self.col:])[:self.cols-self.col]
             self._normalize_row(self.row)
+        elif final in ('L','M') and not body.startswith(('?','>','=')):
+            # IL/DL appear in agy 1.5 renders. No scroll margins (DECSTBM) are supported, so the
+            # region is always the whole screen: lines below the cursor shift and the cursor goes to column one.
+            n=min(n,self.rows-self.row)
+            if final=='L':
+                self.cells[self.row:self.row]=[[' ']*self.cols for _ in range(n)]; del self.cells[self.rows:]
+                self.tinted[self.row:self.row]=[[False]*self.cols for _ in range(n)]; del self.tinted[self.rows:]
+            else:
+                del self.cells[self.row:self.row+n]; self.cells.extend([' ']*self.cols for _ in range(n))
+                del self.tinted[self.row:self.row+n]; self.tinted.extend([False]*self.cols for _ in range(n))
+            self.col=0
+        elif final=='m' and not body.startswith(('?','>','=')): self._sgr(body)
         elif final=='s': self.saved=(self.row,self.col)
         elif final=='u' and not body.startswith(('?','>','=')): self.row,self.col=self.saved
         elif final in ('h','l') and body.startswith('?') and any(value in (47,1047,1049) for value in p):
@@ -307,6 +338,30 @@ class TerminalScreen:
             elif ch=='\t':self.col=min(self.cols,((self.col//8)+1)*8)
             elif ch>=' ':self._write(ch)
     def lines(self): return [''.join(line).rstrip() for line in self.cells]
+    def only_tinted_after(self, row, col):
+        """True when every visible glyph from col onward was drawn in a non-default foreground."""
+        return all(self.tinted[row][c] for c in range(max(0,col),self.cols) if self.cells[row][c].strip())
+    def agy15_idle_input(self):
+        """agy 1.5 idle layout, bottom up: status block led by '╭─ ● READY', a rule line,
+        the input row '>' plus an optional tinted placeholder (which may wrap), and a rule line.
+        Any untinted text after the marker is a typed draft, so the field is not empty."""
+        lines=self.lines(); rule=lambda line: bool(line) and all(ch in '─━' for ch in line)
+        end=len(lines)-1
+        while end>=0 and not lines[end].strip(): end-=1
+        # The status block is two rows ('╭─' and '╰─'); allow wraps on narrow terminals.
+        status=next((row for row in range(end,max(-1,end-4),-1) if lines[row].strip().startswith('╭─')),None)
+        if status is None or not re.match(r'╭─\s*● READY(\s|$)',lines[status].strip()): return False
+        row=status-1
+        while row>=0 and not lines[row].strip(): row-=1
+        if row<0 or not rule(lines[row].strip()): return False
+        body=[]; row-=1
+        while row>=0 and not rule(lines[row].strip()) and len(body)<4: body.append(row); row-=1
+        if row<0 or not rule(lines[row].strip()): return False
+        body=[r for r in reversed(body) if lines[r].strip()]
+        if not body: return False
+        first=body[0]; marker=len(lines[first])-len(lines[first].lstrip())
+        if self.cells[first][marker]!='>': return False
+        return self.only_tinted_after(first,marker+1) and all(self.only_tinted_after(r,0) for r in body[1:])
     def _expected_end(self, expected):
         lines=self.lines()
         # On narrow terminals agy's renderer wraps one logical receipt across physical rows.
@@ -655,7 +710,7 @@ class Supervisor:
         last_output=getattr(self,'last_output',0)
         if last_output>0 and time.monotonic()-last_output<0.3: return False
         footer=screen.tail_with_prefix('? for shortcuts')
-        if footer is None:return False
+        if footer is None:return screen.agy15_idle_input()
         footer_text=''.join(line.strip() for line in screen.lines()[footer[0]:footer[1]+1])
         if ' ·' not in footer_text:return False
         # Inspect only the bottom footer and the input area above it, not the whole body.
