@@ -753,6 +753,11 @@ class Supervisor:
             if self.resume_requested:
                 self.resume_requested=False
                 if self.state.get('supervisorPhase')=='WAITING_FOR_RESULT': self.fail('refused resume request during a delivery turn'); continue
+                violations=getattr(self,'violations',None)
+                if violations is not None and violations.exists() and violations.read_text().strip():
+                    print('\r\nRefused monitor resume request: read-denied guard is active. Stop the TUI and run `agy-tui reset-guard`',file=sys.stderr)
+                    continue
+                if not self.state.get('batch'): self.state['durableAttention']=False
                 self.state['manualResumeRequired']=False; self.state['humanInputActive']=False; self.state['humanInputSawNonIdle']=False; self.human_input_restart_recovery=False; self.human_idle_since=None; self.state['supervisorPhase']='WAITING_FOR_IDLE'; self.save()
                 print('\r\nAccepted monitor resume request. Delivery will continue after the empty input prompt is confirmed',file=sys.stderr)
             if self.stop_reason:
@@ -766,8 +771,13 @@ class Supervisor:
             # If child rendering and parent input are ready together, update the screen model first.
             # This prevents an unreflected permission footer from being mistaken for normal input.
             if self.master in r:
-                data=os.read(self.master,65536)
-                if not data: self.fail('agy TUI exited'); break
+                try: data=os.read(self.master,65536)
+                except OSError as exc:
+                    if exc.errno!=errno.EIO: raise
+                    data=b''
+                if not data:
+                    if self.state.get('batch') and self.state['batch'].get('phase')!='completed': self.fail('agy TUI exited')
+                    break
                 self.last_output=time.monotonic()
                 os.write(sys.stdout.fileno(),data); self.screen.feed(data); text=data.decode(errors='replace'); self.buffer=(self.buffer+text)[-65536:]
                 b=self.state.get('batch')

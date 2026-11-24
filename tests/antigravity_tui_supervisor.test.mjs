@@ -1250,3 +1250,102 @@ t.feed(b'\\x1b[3;1H\\x1b[38;2;1;2;3mx\\x1b[0my\\x1b[38;5;8mz\\x1b[mw')
 assert [t.tinted[2][c] for c in range(4)] == [True, False, True, False]
 `);
 });
+
+test('a clean agy exit without an unresolved batch does not raise durableAttention; exit with an unresolved batch still fails closed', () => {
+  runPython(`
+import errno
+import importlib.util
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+def run_exit(read_fn, batch):
+    s = module.Supervisor.__new__(module.Supervisor)
+    s.stopping = False; s.resize_requested = False; s.resume_requested = False; s.stop_reason = None
+    s.master = 987656
+    s.state = {'supervisorPhase': 'WAITING_FOR_IDLE', 'durableAttention': False, 'batch': batch}
+    s.save = lambda: None
+    s.update_human_input_state = lambda: None
+    s.maybe_poll = lambda: None
+    original_select = module.select.select
+    original_read = module.os.read
+    module.select.select = lambda *_args: ([s.master], [], [])
+    module.os.read = read_fn
+    try:
+        s.loop()
+    finally:
+        module.select.select = original_select
+        module.os.read = original_read
+    return s.state
+
+def raise_eio(_fd, _size):
+    raise OSError(errno.EIO, 'Input/output error')
+
+for reader in (lambda _fd, _size: b'', raise_eio):
+    clean = run_exit(reader, None)
+    assert clean['durableAttention'] is False
+    assert clean['supervisorPhase'] == 'WAITING_FOR_IDLE'
+    dirty = run_exit(reader, {'id': 'b1', 'phase': 'sent'})
+    assert dirty['durableAttention'] is True
+    assert dirty['supervisorPhase'] == 'NEEDS_ATTENTION'
+    assert dirty['batch']['phase'] == 'uncertain'
+`);
+});
+
+test('resume clears durableAttention when no batch or read-denied violation exists, and refuses when violations remain', () => {
+  runPython(`
+import contextlib
+import importlib.util
+import io
+import tempfile
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+def run_resume(violation_text, batch=None):
+    root = Path(tempfile.mkdtemp())
+    s = module.Supervisor.__new__(module.Supervisor)
+    s.stopping = False; s.resize_requested = False; s.resume_requested = True; s.stop_reason = None
+    s.master = 987657
+    s.violations = root / 'violations'
+    s.violations.write_text(violation_text)
+    s.state = {
+        'supervisorPhase': 'WAITING_FOR_IDLE',
+        'manualResumeRequired': True,
+        'humanInputActive': True,
+        'humanInputSawNonIdle': False,
+        'durableAttention': True,
+        'batch': batch,
+    }
+    s.human_input_restart_recovery = True
+    s.human_idle_since = None
+    s.save = lambda: None
+    s.update_human_input_state = lambda: None
+    s.maybe_poll = lambda: None
+    original_select = module.select.select
+    def stop_after_one(*_args):
+        s.stopping = True
+        return ([], [], [])
+    module.select.select = stop_after_one
+    stderr = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(stderr):
+            s.loop()
+    finally:
+        module.select.select = original_select
+    return s.state, stderr.getvalue()
+
+cleared, msg = run_resume('')
+assert cleared['durableAttention'] is False
+assert cleared['manualResumeRequired'] is False
+assert cleared['humanInputActive'] is False
+assert 'Accepted monitor resume request' in msg
+
+refused, msg = run_resume('{"event":"read-denied"}\\n')
+assert refused['durableAttention'] is True
+assert refused['manualResumeRequired'] is True
+assert refused['humanInputActive'] is True
+assert 'reset-guard' in msg
+`);
+});
