@@ -1195,3 +1195,389 @@ assert module.explain_claim_refusal('unknown:claim_failed', str(project), 'demo'
 assert module.explain_claim_refusal('held:no-pid-here', str(project), 'demo', 'agy') == 'held:no-pid-here'
 `);
 });
+
+test('agy 1.5 idle layout: injectable with a tinted placeholder, not with a draft, a busy status, or a dialog', () => {
+  runPython(`
+import importlib.util
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+s = module.Supervisor.__new__(module.Supervisor)
+s.last_output = 0
+RULE = '\\x1b[38;2;65;72;104m' + '─' * 80 + '\\x1b[m'
+MARK = '\\x1b[38;2;122;162;247m>\\x1b[m '
+HINT = '\\x1b[38;2;154;165;206m{}\\x1b[m'
+STATUS = '\\x1b[90m╭─\\x1b[m \\x1b[92;1m● {}\\x1b[90;22m ╱ \\x1b[95;3mModel (Medium)\\x1b[m\\r\\n\\x1b[90m╰─ctx \\x1b[97;1m0.0%\\x1b[90;22m · quota\\x1b[m'
+def screen(input_row, status='READY', cols=100):
+    s.screen = module.TerminalScreen(20, cols)
+    s.screen.feed(('banner\\r\\n\\r\\n' + RULE + '\\r\\n' + input_row + '\\r\\n' + RULE + '\\r\\n' + STATUS.format(status)).encode())
+    assert not s.screen.uncertain, s.screen.uncertain_reason
+    return s.input_ready()
+assert screen(MARK + HINT.format('Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'))
+assert screen(MARK + HINT.format('Plan mode: research & plan only'))
+assert screen('\\x1b[38;2;122;162;247m>\\x1b[m'), 'an empty marker without placeholder is idle'
+assert screen(MARK + HINT.format('Auto mode: ' + 'x' * 120), cols=100), 'a wrapped placeholder is still idle'
+assert screen('\\x1b[38;5;12m>\\x1b[0m \\x1b[38;5;8mAuto mode: edits\\x1b[0m'), '256-color placeholder'
+assert not screen(MARK + 'draft'), 'untinted text is a typed draft'
+assert not screen(MARK + HINT.format('Auto mode') + ' draft'), 'mixed placeholder and draft'
+assert not screen(MARK + HINT.format('Auto mode: edits'), status='WORKING')
+assert not screen(MARK + HINT.format('Auto mode: edits'), status='READYING')
+assert not screen('> Yes, I trust this folder'), 'a dialog row is not an input field'
+# Typed draft replacing the placeholder in place, as agy 1.5.13 renders it.
+screen(MARK + HINT.format('Auto mode: edits & safe commands'))
+s.screen.row, s.screen.col = 3, 2
+s.screen.feed(b'\\x1b[?25lx\\x1b[K\\x1b[?25h')
+assert not s.input_ready()
+`);
+});
+
+test('IL/DL shift lines and their tint; SGR tracking resets on 0 and 39', () => {
+  runPython(`
+import importlib.util
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+t = module.TerminalScreen(4, 10)
+t.feed(b'a\\r\\n\\x1b[31mb\\x1b[39mc\\r\\nd\\x1b[2;1H\\x1b[1L')
+assert not t.uncertain, t.uncertain_reason
+assert t.lines() == ['a', '', 'bc', 'd'], t.lines()
+assert t.tinted[2][0] and not t.tinted[2][1]
+t.feed(b'\\x1b[1;1H\\x1b[2M')
+assert t.lines() == ['bc', 'd', '', ''], t.lines()
+assert t.tinted[0][0] and not t.tinted[0][1]
+t.feed(b'\\x1b[3;1H\\x1b[38;2;1;2;3mx\\x1b[0my\\x1b[38;5;8mz\\x1b[mw')
+assert [t.tinted[2][c] for c in range(4)] == [True, False, True, False]
+`);
+});
+
+test('a clean agy exit without an unresolved batch does not raise durableAttention; exit with an unresolved batch still fails closed', () => {
+  runPython(`
+import errno
+import importlib.util
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+def run_exit(read_fn, batch):
+    s = module.Supervisor.__new__(module.Supervisor)
+    s.stopping = False; s.resize_requested = False; s.resume_requested = False; s.stop_reason = None
+    s.master = 987656
+    s.state = {'supervisorPhase': 'WAITING_FOR_IDLE', 'durableAttention': False, 'batch': batch}
+    s.save = lambda: None
+    s.update_human_input_state = lambda: None
+    s.maybe_poll = lambda: None
+    original_select = module.select.select
+    original_read = module.os.read
+    module.select.select = lambda *_args: ([s.master], [], [])
+    module.os.read = read_fn
+    try:
+        s.loop()
+    finally:
+        module.select.select = original_select
+        module.os.read = original_read
+    return s.state
+
+def raise_eio(_fd, _size):
+    raise OSError(errno.EIO, 'Input/output error')
+
+for reader in (lambda _fd, _size: b'', raise_eio):
+    clean = run_exit(reader, None)
+    assert clean['durableAttention'] is False
+    assert clean['supervisorPhase'] == 'WAITING_FOR_IDLE'
+    dirty = run_exit(reader, {'id': 'b1', 'phase': 'sent'})
+    assert dirty['durableAttention'] is True
+    assert dirty['supervisorPhase'] == 'NEEDS_ATTENTION'
+    assert dirty['batch']['phase'] == 'uncertain'
+`);
+});
+
+test('resume clears durableAttention when no batch or read-denied violation exists, and refuses when violations remain', () => {
+  runPython(`
+import contextlib
+import importlib.util
+import io
+import tempfile
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+def run_resume(violation_text, batch=None):
+    root = Path(tempfile.mkdtemp())
+    s = module.Supervisor.__new__(module.Supervisor)
+    s.stopping = False; s.resize_requested = False; s.resume_requested = True; s.stop_reason = None
+    s.master = 987657
+    s.violations = root / 'violations'
+    s.violations.write_text(violation_text)
+    s.state = {
+        'supervisorPhase': 'WAITING_FOR_IDLE',
+        'manualResumeRequired': True,
+        'humanInputActive': True,
+        'humanInputSawNonIdle': False,
+        'durableAttention': True,
+        'batch': batch,
+    }
+    s.human_input_restart_recovery = True
+    s.human_idle_since = None
+    s.save = lambda: None
+    s.update_human_input_state = lambda: None
+    s.maybe_poll = lambda: None
+    original_select = module.select.select
+    def stop_after_one(*_args):
+        s.stopping = True
+        return ([], [], [])
+    module.select.select = stop_after_one
+    stderr = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(stderr):
+            s.loop()
+    finally:
+        module.select.select = original_select
+    return s.state, stderr.getvalue()
+
+cleared, msg = run_resume('')
+assert cleared['durableAttention'] is False
+assert cleared['manualResumeRequired'] is False
+assert cleared['humanInputActive'] is False
+assert 'Accepted monitor resume request' in msg
+
+refused, msg = run_resume('{"event":"read-denied"}\\n')
+assert refused['durableAttention'] is True
+assert refused['manualResumeRequired'] is True
+assert refused['humanInputActive'] is True
+assert 'reset-guard' in msg
+`);
+});
+
+test('terminal query replies, focus events, mouse events, and key-release events on stdin forward to agy without pausing or failing', () => {
+  runPython(`
+import importlib.util
+import sys
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+non_human = [
+    b'\\x1b[?2026;2$y\\x1b[?2027;2$y\\x1b]11;rgb:1c1c/1c1c/1c1c\\x07\\x1b[?5u',
+    b'\\x1b]11;rgb:1a1b/2626/3636\\x1b\\\\\\x1b]7501;1\\x1b\\\\',
+    b'\\x1b[?62;22c\\x1b[>1;10;0c\\x1b[>4;2m\\x1b[24;1R\\x1b[0n',
+    b'\\x1b[I',
+    b'\\x1b[O',
+    b'\\x1b[<35;42;15M\\x1b[<64;42;15M\\x1b[<0;10;20m',
+    b'\\x1b[13;1:3u\\x1b[27:3u',
+    b'\\x1bP1+r544e=787465726d\\x1b\\\\\\x1bP>|Ghostty 1.4.1\\x1b\\\\',
+]
+for sample in non_human:
+    assert module.Supervisor.is_terminal_response(sample), sample
+
+human = [
+    b'a',
+    b'\\r',
+    b'\\x7f',
+    b'\\x1b',
+    b'\\x1b[A',
+    b'\\x1bOA',
+    b'\\x1b[13u',
+    b'\\x1b[97;1:1u',
+    b'\\x1b[200~hello\\x1b[201~',
+    b'\\x1b[Ihello',
+]
+for sample in human:
+    assert not module.Supervisor.is_terminal_response(sample), sample
+
+stdin_fd = sys.stdin.fileno()
+master_fd = 987658
+for phase, batch in [('WAITING_FOR_IDLE', None), ('WAITING_FOR_RESULT', {'id': 'b1', 'phase': 'sent', 'receipt': 'AGMSG_RECEIVED:b1'})]:
+    forwarded = []
+    s = module.Supervisor.__new__(module.Supervisor)
+    s.stopping = False; s.resize_requested = False; s.resume_requested = False; s.stop_reason = None
+    s.master = master_fd
+    s.state = {'supervisorPhase': phase, 'humanInputActive': False, 'humanInputSawNonIdle': False, 'durableAttention': False, 'manualResumeRequired': False, 'batch': batch}
+    s.save = lambda: None
+    s.update_human_input_state = lambda: None
+    s.maybe_poll = lambda: None
+    s.permission_input_rejection_reason = lambda: 'not-permission'
+    s.permission_input_ready = lambda: False
+    chunks = list(non_human)
+    original_select = module.select.select
+    original_read = module.os.read
+    original_write = module.os.write
+    def next_select(*_args):
+        if not chunks:
+            s.stopping = True
+            return ([], [], [])
+        return ([stdin_fd], [], [])
+    module.select.select = next_select
+    module.os.read = lambda _fd, _size: chunks.pop(0)
+    module.os.write = lambda fd, data: forwarded.append((fd, data)) or len(data)
+    try:
+        s.loop()
+    finally:
+        module.select.select = original_select
+        module.os.read = original_read
+        module.os.write = original_write
+    assert s.state['humanInputActive'] is False, phase
+    assert s.state['durableAttention'] is False, phase
+    assert len(forwarded) == len(non_human), phase
+`);
+});
+
+test('Ghostty REP, tmux HPA, SU/SD, Kitty keyboard pop, and boxed placeholder above shortcuts footer stay certain and idle', () => {
+  runPython(`
+import importlib.util
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+s = module.Supervisor.__new__(module.Supervisor)
+s.last_output = 0
+s.state = {'supervisorPhase': 'WAITING_FOR_IDLE', 'batch': None}
+s.screen = module.TerminalScreen(16, 100)
+# Render an agy 1.5 Ghostty frame using CSI REP for dividers, HPA for cursor positioning, and Kitty keyboard pop <1u.
+frame = (
+    '\\x1b[>5u\\x1b[?u\\x1b[<1u'
+    'banner\\r\\n\\r\\n'
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[38;2;122;162;247m>\\x1b[m\\x1b[3\\x60\\x1b[38;2;126;134;173mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\\x1b[m\\r\\n'
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[90m╭─\\x1b[m \\x1b[92;1m● READY\\x1b[90;22m ╱ \\x1b[95;3mGemini 4 Carbon (Medium)\\x1b[m\\r\\n'
+    '\\x1b[90m╰─ctx \\x1b[97;1m0.0%\\x1b[90;22m · quota 29.94% weekly\\x1b[m'
+)
+s.screen.feed(frame.encode())
+assert not s.screen.uncertain, s.screen.uncertain_reason
+assert s.input_ready(), s.screen.lines()
+
+# Boxed tinted placeholder above default '? for shortcuts' footer is also idle, while untinted draft is not.
+s.screen = module.TerminalScreen(12, 100)
+s.screen.feed((
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[38;2;122;162;247m>\\x1b[m \\x1b[38;2;126;134;173mAuto mode: edits & safe commands\\x1b[m\\r\\n'
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '? for shortcuts  Gemini 4 Carbon · medium'
+).encode())
+assert not s.screen.uncertain
+assert s.input_ready()
+
+s.screen = module.TerminalScreen(12, 100)
+s.screen.feed((
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[38;2;122;162;247m>\\x1b[m typed draft\\r\\n'
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '? for shortcuts  Gemini 4 Carbon · medium'
+).encode())
+assert not s.input_ready()
+
+# SU/SD scroll screen and tint without marking uncertain.
+t = module.TerminalScreen(3, 10)
+t.feed(b'\\x1b[31mrow1\\x1b[m\\r\\nrow2\\r\\n\\x1b[32mrow3\\x1b[m\\x1b[1S')
+assert not t.uncertain
+assert t.lines() == ['row2', 'row3', ''], t.lines()
+assert not t.tinted[0][0] and t.tinted[1][0]
+t.feed(b'\\x1b[1T')
+assert t.lines() == ['', 'row2', 'row3'], t.lines()
+assert not t.tinted[1][0] and t.tinted[2][0]
+
+# Stale uncertain state clears in WAITING_FOR_IDLE with no batch, but stays fail-closed when a batch is present.
+s.screen = module.TerminalScreen(12, 100)
+s.screen.feed(b'\\x1b[999z')
+assert s.screen.uncertain
+s.screen.feed((
+    '\\r\\n\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[38;2;122;162;247m>\\x1b[m\\r\\n'
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[90m╭─\\x1b[m \\x1b[92;1m● READY\\x1b[m\\r\\n\\x1b[90m╰─ctx\\x1b[m'
+).encode())
+s.state = {'supervisorPhase': 'WAITING_FOR_IDLE', 'batch': {'id': 'b1', 'phase': 'prepared'}}
+assert not s.input_ready(), 'uncertain screen must remain fail-closed while a batch is pending'
+assert s.screen.uncertain
+s.state = {'supervisorPhase': 'WAITING_FOR_IDLE', 'batch': None}
+assert s.input_ready(), 'uncertain screen clears in WAITING_FOR_IDLE when no batch is active'
+assert not s.screen.uncertain
+`);
+});
+
+test('a no-echo keystroke on an already-idle prompt transitions through non-idle debounce and auto-resumes without deadlocking', () => {
+  runPython(`
+import contextlib
+import importlib.util
+import io
+import sys
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+now = {'value': 100.0}
+module.time.monotonic = lambda: now['value']
+
+stdin_fd = sys.stdin.fileno()
+master_fd = 987659
+s = module.Supervisor.__new__(module.Supervisor)
+s.HUMAN_IDLE_STABLE_SECONDS = 0.6
+s.stopping = False; s.resize_requested = False; s.resume_requested = False; s.stop_reason = None
+s.master = master_fd
+s.last_output = 10.0
+s.last_poll = 100.0
+s.a = type('Args', (), {'poll': 2.0})()
+s.human_idle_since = None
+s.human_input_restart_recovery = False
+s.violations = type('Violations', (), {'exists': lambda self: False})()
+s.state = {
+    'supervisorPhase': 'WAITING_FOR_IDLE',
+    'manualResumeRequired': False,
+    'humanInputActive': False,
+    'humanInputSawNonIdle': False,
+    'durableAttention': False,
+    'batch': None,
+}
+saves = []
+s.save = lambda: saves.append(dict(s.state))
+s.check_guard = lambda: None
+s.screen = module.TerminalScreen(12, 100)
+s.screen.feed((
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[38;2;122;162;247m>\\x1b[m \\x1b[38;2;126;134;173mAuto mode: edits\\x1b[m\\r\\n'
+    '\\x1b[38;2;65;72;104m─\\x1b[99b\\x1b[m\\r\\n'
+    '\\x1b[90m╭─\\x1b[m \\x1b[92;1m● READY\\x1b[m\\r\\n\\x1b[90m╰─ctx\\x1b[m'
+).encode())
+
+# Step 1: Backspace arrives on an already-empty idle prompt; agy emits 0 bytes in response.
+step = {'n': 0}
+original_select = module.select.select
+original_read = module.os.read
+original_write = module.os.write
+def scripted_select(rlist, *_args):
+    if rlist == [stdin_fd, master_fd] and len(_args) >= 3 and _args[2] == 0:
+        return ([], [], [])
+    step['n'] += 1
+    if step['n'] == 1:
+        return ([stdin_fd], [], [])
+    if step['n'] == 2:
+        # Second keystroke while already paused must not reset humanInputSawNonIdle back to False.
+        now['value'] += 0.05
+        return ([stdin_fd], [], [])
+    if step['n'] == 3:
+        now['value'] += 0.35
+        return ([], [], [])
+    if step['n'] == 4:
+        now['value'] += 0.65
+        return ([], [], [])
+    s.stopping = True
+    return ([], [], [])
+
+module.select.select = scripted_select
+module.os.read = lambda _fd, _size: b'\\x7f'
+module.os.write = lambda _fd, data: len(data)
+try:
+    with contextlib.redirect_stderr(io.StringIO()):
+        s.loop()
+finally:
+    module.select.select = original_select
+    module.os.read = original_read
+    module.os.write = original_write
+
+assert any(entry['humanInputActive'] and entry['humanInputSawNonIdle'] for entry in saves), saves
+assert s.state['humanInputActive'] is False, s.state
+assert s.state['humanInputSawNonIdle'] is False, s.state
+`);
+});
