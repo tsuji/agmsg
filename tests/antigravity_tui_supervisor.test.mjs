@@ -1581,3 +1581,143 @@ assert s.state['humanInputActive'] is False, s.state
 assert s.state['humanInputSawNonIdle'] is False, s.state
 `);
 });
+
+test('quiet option and AGMSG_ANTIGRAVITY_QUIET suppress supervisor status notices while preserving fail errors', () => {
+  runPython(`
+import contextlib
+import importlib.util
+import io
+import os
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location('supervisor', ${JSON.stringify(supervisor)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+def exercise(quiet_flag, env_val):
+    old_env = os.environ.get('AGMSG_ANTIGRAVITY_QUIET')
+    if env_val is None:
+        os.environ.pop('AGMSG_ANTIGRAVITY_QUIET', None)
+    else:
+        os.environ['AGMSG_ANTIGRAVITY_QUIET'] = env_val
+    try:
+        root = Path(tempfile.mkdtemp())
+        s = module.Supervisor.__new__(module.Supervisor)
+        s.HUMAN_IDLE_STABLE_SECONDS = 0.0
+        s.a = SimpleNamespace(team='demo', name='agy', quiet=quiet_flag)
+        s.project = '/tmp/proj'
+        s.master = 987660
+        s.save = lambda: None
+        s.check_guard = lambda: None
+        s.call = lambda *_args, **_kwargs: ''
+        s.injection_ready = lambda: True
+        s.maybe_poll = lambda: None
+        s.violations = root / 'violations'
+        s.violations.write_text('')
+        s.state = {
+            'supervisorPhase': 'WAITING_FOR_IDLE',
+            'manualResumeRequired': True,
+            'humanInputActive': False,
+            'humanInputSawNonIdle': False,
+            'durableAttention': False,
+            'batch': None,
+        }
+        s.human_idle_since = None
+        s.human_input_restart_recovery = True
+        notice_err = io.StringIO()
+        with contextlib.redirect_stderr(notice_err):
+            s.print_resume_hint_if_paused()
+            s.pause_for_human_input()
+            s.allow_permission_input()
+            s.state['manualResumeRequired'] = False
+            s.update_human_input_state()
+            s.update_human_input_state()
+            s.state['batch'] = {'id': 'b1', 'messages': [{'id': 'm1', 'body': 'ok'}], 'manualResumeAfterAck': True}
+            s.ack()
+            s.stopping = False; s.resize_requested = False; s.resume_requested = True; s.stop_reason = None
+            original_select = module.select.select
+            def stop_once(*_args):
+                s.stopping = True
+                return ([], [], [])
+            module.select.select = stop_once
+            try:
+                s.loop()
+            finally:
+                module.select.select = original_select
+        fail_err = io.StringIO()
+        with contextlib.redirect_stderr(fail_err):
+            s.fail('fatal test error')
+        return notice_err.getvalue(), fail_err.getvalue()
+    finally:
+        if old_env is None:
+            os.environ.pop('AGMSG_ANTIGRAVITY_QUIET', None)
+        else:
+            os.environ['AGMSG_ANTIGRAVITY_QUIET'] = old_env
+
+verbose_notices, verbose_fail = exercise(False, None)
+assert '[agmsg] Delivery is paused.' in verbose_notices
+assert '[agmsg] Automatic delivery is paused' in verbose_notices
+assert '[agmsg] Relayed human input' in verbose_notices
+assert '[agmsg] Resumed automatic delivery' in verbose_notices
+assert '[agmsg] Stopped subsequent automatic delivery' in verbose_notices
+assert 'Accepted monitor resume request' in verbose_notices
+assert 'fatal test error; stopping without ack' in verbose_fail
+
+for q_flag, env_v in [(True, None), (False, '1'), (False, 'true')]:
+    quiet_notices, quiet_fail = exercise(q_flag, env_v)
+    assert quiet_notices == '', (q_flag, env_v, quiet_notices)
+    assert 'fatal test error; stopping without ack' in quiet_fail
+`);
+});
+
+test('agy-tui.sh forwards --quiet / -q / AGMSG_ANTIGRAVITY_QUIET before -- and leaves agy args untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agmsg-tui-quiet-argv-'));
+  const install = path.join(dir, 'install');
+  const project = path.join(dir, 'project');
+  fs.mkdirSync(install);
+  fs.mkdirSync(project);
+  fs.cpSync(path.join(repo, 'scripts'), path.join(install, 'scripts'), { recursive: true });
+  const env = {
+    ...process.env,
+    AGMSG_STORAGE_DRIVER: 'sqlite',
+    AGMSG_STORAGE_PATH: path.join(install, 'db'),
+    AGMSG_CONFIG: path.join(dir, 'config.json'),
+  };
+  const run = (script, args) => {
+    const result = spawnSync('bash', [path.join(install, 'scripts', script), ...args], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return result.stdout;
+  };
+  run('join.sh', ['fixture', 'worker', 'antigravity', project]);
+  run('delivery.sh', ['set', 'monitor', 'antigravity', project]);
+
+  const agyTuiDir = path.join(install, 'scripts/drivers/types/antigravity');
+  const agyTuiPath = path.join(agyTuiDir, 'agy-tui.sh');
+  const captureFile = path.join(dir, 'monitor-args.txt');
+  fs.writeFileSync(
+    path.join(agyTuiDir, 'antigravity-tui-monitor.sh'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > ${JSON.stringify(captureFile)}\n`,
+    { mode: 0o755 },
+  );
+  const fakeAgy = path.join(dir, 'agy');
+  fs.writeFileSync(fakeAgy, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const help = spawnSync('bash', [agyTuiPath, '--help'], { env, encoding: 'utf8' });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--quiet\|-q/);
+
+  for (const [args, extraEnv] of [
+    [[agyTuiPath, '--quiet', '--project', project, '--agy', fakeAgy, '--', '--agy-flag'], {}],
+    [[agyTuiPath, '-q', '--project', project, '--agy', fakeAgy, '--', '--agy-flag'], {}],
+    [[agyTuiPath, '--project', project, '--agy', fakeAgy, '--', '--agy-flag'], { AGMSG_ANTIGRAVITY_QUIET: '1' }],
+  ]) {
+    const res = spawnSync('bash', args, { env: { ...env, ...extraEnv }, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const captured = fs.readFileSync(captureFile, 'utf8').trim().split('\n');
+    const dashIndex = captured.indexOf('--');
+    assert.notEqual(dashIndex, -1, captured);
+    assert.ok(captured.slice(0, dashIndex).includes('--quiet'), captured);
+    assert.deepEqual(captured.slice(dashIndex + 1), ['--agy-flag']);
+  }
+});

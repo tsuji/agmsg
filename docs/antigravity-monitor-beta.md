@@ -82,8 +82,14 @@ project; it refuses (fail-closed) if zero or several are registered. Pass them
 explicitly when the project has more than one.
 
 ```
-Usage: agy-tui [status|stop|resume|reset-guard|ack|replay] [--project <path>] [--team <team>] [--name <role>] [--agy <path>] [-- agy options...]
+Usage: agy-tui [status|stop|resume|reset-guard|ack|replay] [--project <path>] [--team <team>] [--name <role>] [--agy <path>] [--quiet|-q] [-- agy options...]
 ```
+
+Pass `--quiet` (`-q`), or set `AGMSG_ANTIGRAVITY_QUIET=1`, to suppress supervisor
+status notices (`[agmsg] ...`) written to stderr while the TUI is running,
+preventing them from disturbing the Antigravity CLI screen layout. Fatal stop
+errors and explicit subcommand output (`status`, `stop`, `resume`, `reset-guard`)
+are still printed.
 
 Anything after `--` is passed to the real `agy` process unchanged, for
 example `agy-tui --team T --name R -- --dangerously-skip-permissions`.

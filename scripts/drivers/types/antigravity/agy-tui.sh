@@ -8,9 +8,10 @@ PROJECT="${AGMSG_ANTIGRAVITY_PROJECT:-$(pwd)}"
 TEAM="${AGMSG_ANTIGRAVITY_TEAM:-}"
 ROLE="${AGMSG_ANTIGRAVITY_ROLE:-}"
 AGY="${AGMSG_ANTIGRAVITY_BIN:-}"
+QUIET="${AGMSG_ANTIGRAVITY_QUIET:-}"
 
 usage() {
-  printf '%s\n' 'Usage: agy-tui [status|stop|resume|reset-guard|ack|replay] [--project <path>] [--team <team>] [--name <role>] [--agy <path>] [-- agy options...]'
+  printf '%s\n' 'Usage: agy-tui [status|stop|resume|reset-guard|ack|replay] [--project <path>] [--team <team>] [--name <role>] [--agy <path>] [--quiet|-q] [-- agy options...]'
 }
 
 ACTION=""
@@ -37,6 +38,7 @@ while [ $# -gt 0 ]; do
     --team) TEAM="${2:?--team requires a value}"; shift 2 ;;
     --name) ROLE="${2:?--name requires a value}"; shift 2 ;;
     --agy) AGY="${2:?--agy requires a value}"; shift 2 ;;
+    -q|--quiet) QUIET=1; shift ;;
     --batch) MONITOR_EXTRA+=(--batch "${2:?--batch requires a value}"); shift 2 ;;
     --confirm-id) MONITOR_EXTRA+=(--confirm-id "${2:?--confirm-id requires a value}"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -86,6 +88,9 @@ monitor_args=(
   --name "$ROLE"
   --agy "$AGY"
 )
+case "$QUIET" in
+  1|true|yes) MONITOR_EXTRA+=(--quiet) ;;
+esac
 # The ${arr[@]:+...} guard, not a bare "${arr[@]}", because bash 3.2 (macOS's
 # /bin/bash, what CI actually runs) treats expanding an array with zero
 # elements under `set -u` as an unbound-variable error, even when the array

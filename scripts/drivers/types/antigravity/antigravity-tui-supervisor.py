@@ -462,12 +462,16 @@ class Supervisor:
         self.resume_requested=True
     def request_resize(self, _signum, _frame):
         self.resize_requested=True
+    def notify(self, message):
+        if getattr(getattr(self,'a',None),'quiet',False): return
+        if os.environ.get('AGMSG_ANTIGRAVITY_QUIET','').lower() in ('1','true','yes'): return
+        print(message,file=sys.stderr)
     def pause_for_human_input(self):
         already_paused=self.state.get('humanInputActive',False)
         self.human_idle_since=None
         if not already_paused:
             self.state['humanInputActive']=True; self.state['humanInputSawNonIdle']=False; self.save()
-            print('\r\n[agmsg] Automatic delivery is paused while a person is entering input. It will resume when the empty input prompt returns',file=sys.stderr)
+            self.notify('\r\n[agmsg] Automatic delivery is paused while a person is entering input. It will resume when the empty input prompt returns')
     def permission_input_rejection_reason(self):
         """Return None for the permission UI, otherwise a fail-closed diagnostic reason."""
         screen=getattr(self,'screen',None)
@@ -531,7 +535,7 @@ class Supervisor:
     def allow_permission_input(self):
         # The current batch waits for its receipt; preserve durable pause and set only a temporary input pause.
         self.state['humanInputActive']=True; self.state['humanInputSawNonIdle']=True; self.human_idle_since=None; self.save()
-        print('\r\n[agmsg] Relayed human input to the permission UI. It will resume after confirmation when the empty input prompt returns',file=sys.stderr)
+        self.notify('\r\n[agmsg] Relayed human input to the permission UI. It will resume after confirmation when the empty input prompt returns')
     @staticmethod
     def read_winsize(fd):
         return fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack('HHHH', 0, 0, 0, 0))
@@ -720,7 +724,7 @@ class Supervisor:
         self.state['batch']=None; self.state['supervisorPhase']='WAITING_FOR_IDLE'
         if pause_after_ack:
             self.human_input_seen=True; self.state['manualResumeRequired']=True
-            print('\r\n[agmsg] Stopped subsequent automatic delivery because the message body contained an idle-screen signature. Resume: $agmsg resume',file=sys.stderr)
+            self.notify('\r\n[agmsg] Stopped subsequent automatic delivery because the message body contained an idle-screen signature. Resume: $agmsg resume')
         self.save()
     def maybe_poll(self):
         now=time.monotonic()
@@ -792,7 +796,7 @@ class Supervisor:
         if now-self.human_idle_since<self.HUMAN_IDLE_STABLE_SECONDS:return
         self.state['humanInputActive']=False; self.state['humanInputSawNonIdle']=False
         self.human_input_restart_recovery=False; self.human_idle_since=None; self.save()
-        print('\r\n[agmsg] Resumed automatic delivery after confirming the empty input prompt',file=sys.stderr)
+        self.notify('\r\n[agmsg] Resumed automatic delivery after confirming the empty input prompt')
     def loop(self):
         while not self.stopping:
             if self.resize_requested:
@@ -802,11 +806,11 @@ class Supervisor:
                 if self.state.get('supervisorPhase')=='WAITING_FOR_RESULT': self.fail('refused resume request during a delivery turn'); continue
                 violations=getattr(self,'violations',None)
                 if violations is not None and violations.exists() and violations.read_text().strip():
-                    print('\r\nRefused monitor resume request: read-denied guard is active. Stop the TUI and run `agy-tui reset-guard`',file=sys.stderr)
+                    self.notify('\r\nRefused monitor resume request: read-denied guard is active. Stop the TUI and run `agy-tui reset-guard`')
                     continue
                 if not self.state.get('batch'): self.state['durableAttention']=False
                 self.state['manualResumeRequired']=False; self.state['humanInputActive']=False; self.state['humanInputSawNonIdle']=False; self.human_input_restart_recovery=False; self.human_idle_since=None; self.state['supervisorPhase']='WAITING_FOR_IDLE'; self.save()
-                print('\r\nAccepted monitor resume request. Delivery will continue after the empty input prompt is confirmed',file=sys.stderr)
+                self.notify('\r\nAccepted monitor resume request. Delivery will continue after the empty input prompt is confirmed')
             if self.stop_reason:
                 if self.state.get('batch') and self.state['batch'].get('phase')!='completed': self.fail(self.stop_reason)
                 break
@@ -858,7 +862,7 @@ class Supervisor:
         # already paused, carried over from the state file rather than from
         # anything this process just decided -- silently, unless told here.
         if self.state.get('manualResumeRequired') or self.state.get('humanInputActive') or self.state.get('durableAttention'):
-            print(f"[agmsg] Delivery is paused. Resume with: agy-tui resume --project {shlex.quote(self.project)} --team {shlex.quote(self.a.team)} --name {shlex.quote(self.a.name)}", file=sys.stderr)
+            self.notify(f"[agmsg] Delivery is paused. Resume with: agy-tui resume --project {shlex.quote(self.project)} --team {shlex.quote(self.a.team)} --name {shlex.quote(self.a.name)}")
     def run(self):
         self.acquire()
         self.print_resume_hint_if_paused()
@@ -911,7 +915,7 @@ def recover(a):
         s.close()
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--project',required=True);p.add_argument('--team',required=True);p.add_argument('--name',required=True);p.add_argument('--agy',default='agy');p.add_argument('--poll',type=float,default=2);p.add_argument('--action',choices=['run','status','stop','resume','reset-guard','ack','replay'],default='run');p.add_argument('--batch');p.add_argument('--confirm-id',dest='confirm_ids',action='append')
+    p=argparse.ArgumentParser(); p.add_argument('--project',required=True);p.add_argument('--team',required=True);p.add_argument('--name',required=True);p.add_argument('--agy',default='agy');p.add_argument('--poll',type=float,default=2);p.add_argument('-q','--quiet',action='store_true');p.add_argument('--action',choices=['run','status','stop','resume','reset-guard','ack','replay'],default='run');p.add_argument('--batch');p.add_argument('--confirm-id',dest='confirm_ids',action='append')
     # Anything agy-tui forwards after a literal -- (e.g.
     # --dangerously-skip-permissions) is meant for agy, unchanged -- but only
     # what comes after that explicit marker. agy-tui.sh now hard-refuses any
