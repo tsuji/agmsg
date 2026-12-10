@@ -56,7 +56,7 @@ def proc_start(pid):
     """
     if sys.platform == 'darwin':
         try:
-            result=subprocess.run([sys.executable,str(ROOT/'scripts/drivers/types/antigravity/mac-process-info.py'),str(pid)],capture_output=True,text=True)
+            result=subprocess.run([sys.executable,str(HERE/'mac-process-info.py'),str(pid)],capture_output=True,text=True)
         except OSError as exc:
             raise StartTimeUnreadable(f'cannot determine start time for pid {pid} (libproc: {exc.strerror})') from exc
         if result.returncode == 1:
@@ -170,7 +170,7 @@ class TerminalScreen:
         # agy 1.5 draws its input placeholder tinted and a typed draft in the default color.
         # Only non-blank cells are ever consulted, so blanking a cell need not reset its flag.
         self.tinted=[[False]*self.cols for _ in range(self.rows)]; self.fg_tinted=False
-        self.row=0; self.col=0; self.saved=(0,0); self.state='normal'; self.sequence=''; self.decoder=codecs.getincrementaldecoder('utf-8')('replace'); self.uncertain=False; self.uncertain_reason=None; self.alternate_screen=False
+        self.row=0; self.col=0; self.saved=(0,0); self.state='normal'; self.sequence=''; self.decoder=codecs.getincrementaldecoder('utf-8')('replace'); self.uncertain=False; self.uncertain_reason=None; self.alternate_screen=False; self.last_char=None
     def mark_uncertain(self, reason):
         self.uncertain=True
         if self.uncertain_reason is None:self.uncertain_reason=reason
@@ -185,7 +185,7 @@ class TerminalScreen:
         self.mark_uncertain('resize')
         return True
     def clear(self):
-        self.cells=[[' ']*self.cols for _ in range(self.rows)]; self.row=0; self.col=0
+        self.cells=[[' ']*self.cols for _ in range(self.rows)]; self.row=0; self.col=0; self.last_char=None
     def _scroll(self):
         while self.row>=self.rows:
             self.cells.pop(0); self.cells.append([' ']*self.cols); self.tinted.pop(0); self.tinted.append([False]*self.cols); self.row-=1
@@ -217,12 +217,14 @@ class TerminalScreen:
         width=0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ('W','F') else 1
         if width==0:
             if self.col: self.cells[self.row][self.col-1]+=ch
+            if self.last_char is not None: self.last_char+=ch
             return
         if self.col+width>self.cols: self.col=0; self._linefeed()
         self._detach_cell(self.row,self.col)
         if width==2:self._detach_cell(self.row,self.col+1)
         self.cells[self.row][self.col]=ch; self.tinted[self.row][self.col]=self.fg_tinted
         if width==2 and self.col+1<self.cols:self.cells[self.row][self.col+1]=''; self.tinted[self.row][self.col+1]=self.fg_tinted
+        self.last_char=ch
         self.col+=width
         if self.col>=self.cols:self.col=self.cols
     @staticmethod
@@ -245,13 +247,19 @@ class TerminalScreen:
     def _csi(self, sequence):
         final=sequence[-1]; body=sequence[:-1]; p=self._params(body); n=p[0] or 1
         if final=='A': self.row=max(0,self.row-n)
-        elif final=='B': self.row=min(self.rows-1,self.row+n)
-        elif final=='C': self.col=min(self.cols,self.col+n)
+        elif final in ('B','e') and not body.startswith(('?','>','=','<')): self.row=min(self.rows-1,self.row+n)
+        elif final in ('C','a') and not body.startswith(('?','>','=','<')): self.col=min(self.cols,self.col+n)
         elif final=='D': self.col=max(0,self.col-n)
         elif final=='E': self.row=min(self.rows-1,self.row+n); self.col=0
         elif final=='F': self.row=max(0,self.row-n); self.col=0
-        elif final=='G': self.col=min(self.cols-1,n-1)
-        elif final=='Z' and not body.startswith(('?','>','=')):
+        elif final in ('G','`') and not body.startswith(('?','>','=','<')): self.col=min(self.cols-1,max(0,n-1))
+        elif final=='b' and not body.startswith(('?','>','=','<')):
+            # REP (Repeat Preceding Graphic Character) is advertised by xterm-ghostty and used for agy divider lines.
+            if self.last_char:
+                repeat=self.last_char
+                for _ in range(min(n,self.rows*self.cols)):
+                    for code in repeat: self._write(code)
+        elif final=='Z' and not body.startswith(('?','>','=','<')):
             # CBT (Cursor Backward Tabulation) appears in agy 1.1.27 Read output.
             # Handle only the default eight-column tab stops initialized by DECST8C.
             for _ in range(n): self.col=max(0,((max(1,self.col)-1)//8)*8)
@@ -279,7 +287,7 @@ class TerminalScreen:
             self.cells[self.row][self.col:]=([' ']*n+self.cells[self.row][self.col:])[:self.cols-self.col]
             self.tinted[self.row][self.col:]=([False]*n+self.tinted[self.row][self.col:])[:self.cols-self.col]
             self._normalize_row(self.row)
-        elif final in ('L','M') and not body.startswith(('?','>','=')):
+        elif final in ('L','M') and not body.startswith(('?','>','=','<')):
             # IL/DL appear in agy 1.5 renders. No scroll margins (DECSTBM) are supported, so the
             # region is always the whole screen: lines below the cursor shift and the cursor goes to column one.
             n=min(n,self.rows-self.row)
@@ -290,9 +298,17 @@ class TerminalScreen:
                 del self.cells[self.row:self.row+n]; self.cells.extend([' ']*self.cols for _ in range(n))
                 del self.tinted[self.row:self.row+n]; self.tinted.extend([False]*self.cols for _ in range(n))
             self.col=0
-        elif final=='m' and not body.startswith(('?','>','=')): self._sgr(body)
-        elif final=='s': self.saved=(self.row,self.col)
-        elif final=='u' and not body.startswith(('?','>','=')): self.row,self.col=self.saved
+        elif final in ('S','T') and not body.startswith(('?','>','=','<')):
+            k=min(n,self.rows)
+            if final=='S':
+                del self.cells[:k]; self.cells.extend([' ']*self.cols for _ in range(k))
+                del self.tinted[:k]; self.tinted.extend([False]*self.cols for _ in range(k))
+            else:
+                self.cells[:0]=[[' ']*self.cols for _ in range(k)]; del self.cells[self.rows:]
+                self.tinted[:0]=[[False]*self.cols for _ in range(k)]; del self.tinted[self.rows:]
+        elif final=='m' and not body.startswith(('?','>','=','<')): self._sgr(body)
+        elif final=='s' and not body: self.saved=(self.row,self.col)
+        elif final=='u' and not body.startswith(('?','>','=','<')): self.row,self.col=self.saved
         elif final in ('h','l') and body.startswith('?') and any(value in (47,1047,1049) for value in p):
             # agy 1.1.27 uses the alternate screen as the normal screen throughout.
             # Discard the old screen on a switch and require a complete idle render again.
@@ -341,17 +357,11 @@ class TerminalScreen:
     def only_tinted_after(self, row, col):
         """True when every visible glyph from col onward was drawn in a non-default foreground."""
         return all(self.tinted[row][c] for c in range(max(0,col),self.cols) if self.cells[row][c].strip())
-    def agy15_idle_input(self):
-        """agy 1.5 idle layout, bottom up: status block led by '╭─ ● READY', a rule line,
-        the input row '>' plus an optional tinted placeholder (which may wrap), and a rule line.
-        Any untinted text after the marker is a typed draft, so the field is not empty."""
+    def boxed_idle_input(self, above):
+        """True when immediately above row `above` sits a rule-bounded '>' prompt whose
+        trailing glyphs (if any) are purely a tinted placeholder, not an untinted draft."""
         lines=self.lines(); rule=lambda line: bool(line) and all(ch in '─━' for ch in line)
-        end=len(lines)-1
-        while end>=0 and not lines[end].strip(): end-=1
-        # The status block is two rows ('╭─' and '╰─'); allow wraps on narrow terminals.
-        status=next((row for row in range(end,max(-1,end-4),-1) if lines[row].strip().startswith('╭─')),None)
-        if status is None or not re.match(r'╭─\s*● READY(\s|$)',lines[status].strip()): return False
-        row=status-1
+        row=above-1
         while row>=0 and not lines[row].strip(): row-=1
         if row<0 or not rule(lines[row].strip()): return False
         body=[]; row-=1
@@ -362,6 +372,17 @@ class TerminalScreen:
         first=body[0]; marker=len(lines[first])-len(lines[first].lstrip())
         if self.cells[first][marker]!='>': return False
         return self.only_tinted_after(first,marker+1) and all(self.only_tinted_after(r,0) for r in body[1:])
+    def agy15_idle_input(self):
+        """agy 1.5 idle layout, bottom up: status block led by '╭─ ● READY', a rule line,
+        the input row '>' plus an optional tinted placeholder (which may wrap), and a rule line.
+        Any untinted text after the marker is a typed draft, so the field is not empty."""
+        lines=self.lines()
+        end=len(lines)-1
+        while end>=0 and not lines[end].strip(): end-=1
+        # The status block is two rows ('╭─' and '╰─'); allow wraps on narrow terminals.
+        status=next((row for row in range(end,max(-1,end-4),-1) if lines[row].strip().startswith('╭─')),None)
+        if status is None or not re.match(r'╭─\s*● READY(\s|$)',lines[status].strip()): return False
+        return self.boxed_idle_input(status)
     def _expected_end(self, expected):
         lines=self.lines()
         # On narrow terminals agy's renderer wraps one logical receipt across physical rows.
@@ -405,6 +426,20 @@ class TerminalScreen:
 
 class Supervisor:
     HUMAN_IDLE_STABLE_SECONDS=0.6
+    _TERMINAL_RESPONSE_RE=re.compile(
+        rb'^(?:'
+        rb'\x1b\[\??[0-9;]*\$y'
+        rb'|\x1b\[\?[0-9;]*[cu]'
+        rb'|\x1b\[>[0-9;]*[cm]'
+        rb'|\x1b\[\??[0-9]+;[0-9]+R'
+        rb'|\x1b\[\??0n'
+        rb'|\x1b\[[IO]'
+        rb'|\x1b\[<[0-9]+;[0-9]+;[0-9]+[Mm]'
+        rb'|\x1b\[[0-9]+(?:;[0-9]*)?:3[u~A-Z]'
+        rb'|\x1b\](?:4|10|11|12|52|7501);[^\x07\x1b]*(?:\x07|\x1b\\)'
+        rb'|\x1bP(?:[01][+$]r|>\|?|!\|)[^\x1b]*\x1b\\'
+        rb')+$'
+    )
     def __init__(self, args):
         self.a=args; self.project=str(Path(args.project).absolute()); self.owner=f'{uuid.uuid4()}.{os.getpid()}'
         self.start=proc_start(os.getpid()); self.cap=uuid.uuid4().hex+uuid.uuid4().hex
@@ -418,6 +453,9 @@ class Supervisor:
         signal.signal(signal.SIGINT, self.request_stop)
         signal.signal(signal.SIGUSR1, self.request_resume)
         signal.signal(signal.SIGWINCH, self.request_resize)
+    @classmethod
+    def is_terminal_response(cls, data):
+        return bool(data) and bool(cls._TERMINAL_RESPONSE_RE.match(data))
     def request_stop(self, signum, _frame):
         self.stop_reason=f'external stop request ({signal.Signals(signum).name})'
     def request_resume(self, _signum, _frame):
@@ -426,8 +464,9 @@ class Supervisor:
         self.resize_requested=True
     def pause_for_human_input(self):
         already_paused=self.state.get('humanInputActive',False)
-        self.state['humanInputActive']=True; self.state['humanInputSawNonIdle']=False; self.human_idle_since=None; self.save()
+        self.human_idle_since=None
         if not already_paused:
+            self.state['humanInputActive']=True; self.state['humanInputSawNonIdle']=False; self.save()
             print('\r\n[agmsg] Automatic delivery is paused while a person is entering input. It will resume when the empty input prompt returns',file=sys.stderr)
     def permission_input_rejection_reason(self):
         """Return None for the permission UI, otherwise a fail-closed diagnostic reason."""
@@ -684,14 +723,16 @@ class Supervisor:
             print('\r\n[agmsg] Stopped subsequent automatic delivery because the message body contained an idle-screen signature. Resume: $agmsg resume',file=sys.stderr)
         self.save()
     def maybe_poll(self):
-        if time.monotonic()-self.last_poll<self.a.poll: return
+        now=time.monotonic()
+        if now-self.last_poll<self.a.poll: return
+        self.last_poll=now
         self.check_guard()
         if (not self.injection_ready() or self.state.get('humanInputActive') or
                 self.state.get('manualResumeRequired') or self.state.get('durableAttention')): return
         if self.state['batch']:
             if self.state['batch'].get('phase')=='prepared': self.inject()
             return
-        self.last_poll=time.monotonic(); rows=self.call('peek').strip()
+        rows=self.call('peek').strip()
         if not rows:return
         msgs=[json.loads(x) for x in rows.splitlines()]; chosen=[]; size=0
         for m in msgs:
@@ -706,7 +747,13 @@ class Supervisor:
     def input_ready(self):
         # A footer alone cannot distinguish a permission screen from an in-progress input; require an empty input field too.
         screen=getattr(self,'screen',None)
-        if not screen or screen.uncertain or screen.state!='normal' or screen.decoder.getstate()[0]: return False
+        if not screen or screen.state!='normal' or screen.decoder.getstate()[0]: return False
+        if screen.uncertain:
+            state=getattr(self,'state',None) or {}
+            if state.get('supervisorPhase') in ('WAITING_FOR_IDLE','STARTING') and not state.get('batch'):
+                screen.uncertain=False; screen.uncertain_reason=None
+            else:
+                return False
         last_output=getattr(self,'last_output',0)
         if last_output>0 and time.monotonic()-last_output<0.3: return False
         footer=screen.tail_with_prefix('? for shortcuts')
@@ -717,7 +764,7 @@ class Supervisor:
         # On narrow terminals the footer's right-hand status wraps physically.
         before=[line.strip() for line in screen.lines()[:footer[0]] if line.strip()]
         while before and all(ch in '─━-' for ch in before[-1]): before.pop()
-        return bool(before) and before[-1]=='>'
+        return (bool(before) and before[-1]=='>') or screen.boxed_idle_input(footer[0])
     def injection_ready(self):
         if not self.input_ready(): return False
         master=getattr(self,'master',None)
@@ -793,13 +840,16 @@ class Supervisor:
             if sys.stdin.fileno() in r:
                 data=os.read(sys.stdin.fileno(),4096)
                 if not data: self.stopping=True; break
-                if (self.state.get('supervisorPhase')=='WAITING_FOR_RESULT'
-                        and (permission_before_read or self.permission_input_ready())): self.allow_permission_input()
-                elif self.state.get('supervisorPhase')=='WAITING_FOR_RESULT':
-                    reason=self.permission_input_rejection_reason()
-                    diagnostic=self.permission_screen_diagnostic()
-                    self.fail(f'detected human input during a delivery turn (permission rejection reason=before:{permission_before_reason}, after:{reason}; screen={diagnostic})')
-                else: self.pause_for_human_input()
+                if not self.is_terminal_response(data):
+                    if (self.state.get('supervisorPhase')=='WAITING_FOR_RESULT'
+                            and (permission_before_read or self.permission_input_ready())): self.allow_permission_input()
+                    elif self.state.get('supervisorPhase')=='WAITING_FOR_RESULT':
+                        reason=self.permission_input_rejection_reason()
+                        diagnostic=self.permission_screen_diagnostic()
+                        self.fail(f'detected human input during a delivery turn (permission rejection reason=before:{permission_before_reason}, after:{reason}; screen={diagnostic})')
+                    else:
+                        self.pause_for_human_input()
+                        self.last_output=time.monotonic()
                 os.write(self.master,data)
             self.update_human_input_state()
             self.maybe_poll()
@@ -924,6 +974,14 @@ def main():
         _,reservation,_,_=live[0]
         if a.action=='resume':
             os.kill(int(reservation['pid']),signal.SIGUSR1)
+            deadline=time.monotonic()+0.5
+            while time.monotonic()<deadline:
+                try:
+                    latest=json.loads(Path(reservation['state']).read_text())
+                    if not (latest.get('manualResumeRequired') or latest.get('humanInputActive') or latest.get('durableAttention')): break
+                except (OSError,ValueError,TypeError,json.JSONDecodeError):
+                    break
+                time.sleep(0.02)
             print('Resume request sent. Use this only after confirming that the input field is empty')
             return
         os.kill(int(reservation['pid']),signal.SIGTERM)
